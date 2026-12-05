@@ -8,7 +8,7 @@ function resolveScanApiUrl() {
   const { protocol, hostname, origin } = window.location;
   if (protocol === 'file:') return 'http://127.0.0.1:5000/api/scan';
   if (hostname === 'localhost' || hostname === '127.0.0.1') return `${origin}/api/scan`;
-  return `${RENDER_API_BASE}/api/scan`;
+  return `/api/scan`;
 }
 
 async function fetchWithTimeout(url, options, timeoutMs) {
