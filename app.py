@@ -9,7 +9,8 @@ from flask_cors import CORS
 
 from blocklist_engine import EMPTY_BLOCKLIST, load_blocklist_file, merge_blocklist_indices
 from dataset_loader import load_dataset_blocklist
-from scanner import analyze_url, result_to_dict
+from live_checks import safe_http_probe
+from scanner import ScanResult, analyze_url, result_to_dict
 
 
 def _blocklist_path() -> Path:
@@ -24,16 +25,6 @@ def _dataset_blocklist_path() -> Path | None:
         return None
     p = Path(raw)
     return p if p.is_absolute() else Path(__file__).resolve().parent / p
-
-
-def _bool_param(val, default: bool) -> bool:
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        return val.strip().lower() in ("1", "true", "yes", "on")
-    return bool(val)
 
 
 def _auto_update_urlhaus(ds_path: Path):
@@ -54,8 +45,24 @@ def _auto_update_urlhaus(ds_path: Path):
         except Exception as e:
             print(f"Skipping URLhaus update: {e}")
 
+def _scan_probe(result: ScanResult) -> dict:
+    if not current_app.config["ENABLE_HTTP_PROBE"]:
+        return {"skipped": True, "reason": "disabled"}
+    if (
+        request.remote_addr not in {"127.0.0.1", "::1"}
+        or request.host.partition(":")[0] not in {"127.0.0.1", "localhost"}
+        or request.headers.get("Origin") not in (None, request.host_url.rstrip("/"))
+    ):
+        return {"skipped": True, "reason": "local_only"}
+    if any(finding["code"] == "blocklist_hit" for finding in result.findings):
+        return {"skipped": True, "reason": "blocklist_hit"}
+    return safe_http_probe(result.url)
+
+
 def create_app() -> Flask:
-    app = Flask(__name__)
+    frontend_dir = Path(__file__).resolve().parent / "frontend"
+    app = Flask(__name__, static_folder=frontend_dir / "static")
+    app.config["ENABLE_HTTP_PROBE"] = os.environ.get("ENABLE_HTTP_PROBE") == "1"
     # Allow all origins - covers Netlify, Render previews, and local dev.
     CORS(
         app,
@@ -63,7 +70,6 @@ def create_app() -> Flask:
         allow_headers=["Content-Type", "Authorization"],
         methods=["GET", "POST", "OPTIONS"],
     )
-    frontend_dir = Path(__file__).resolve().parent / "frontend"
     base = load_blocklist_file(_blocklist_path())
     
     ds_path = _dataset_blocklist_path()
@@ -88,24 +94,16 @@ def create_app() -> Flask:
     def api_scan():
         data = request.get_json(silent=True) or {}
         url = data.get("url") or ""
-        live = bool(data.get("live"))
         inc = data.get("include_features", True)
         if isinstance(inc, str):
             inc = inc.strip().lower() in ("1", "true", "yes")
-        vt = _bool_param(data.get("virustotal"), False)
-        ai = _bool_param(data.get("ai"), False)
-        vt_key = data.get("vt_key")
-        ai_key = data.get("ai_key")
         result = analyze_url(
             url,
-            live=live,
             blocklist=current_app.config["BLOCKLIST"],
             include_features=bool(inc),
-            virustotal=vt,
-            ai=ai,
-            vt_key=vt_key,
-            openai_key=ai_key,
         )
+        if data.get("probe_http") is True:
+            result.live_meta = {"probe": _scan_probe(result)}
         return jsonify(result_to_dict(result))
 
     return app

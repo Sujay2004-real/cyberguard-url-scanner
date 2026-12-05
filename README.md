@@ -1,111 +1,50 @@
-# cyberguard-url-scanner
-Advanced URL Threat Analysis Engine. A decoupled cybersecurity tool featuring a Python/Flask API backend and a lightweight HTML/JS frontend. Integrates heuristic analysis, lexical telemetry, active HTTP probing, and threat intel providers (VirusTotal &amp; OpenAI) to assess URL risk
-You can copy and paste the following directly into your GitHub README.md.
+# CyberGuard URL Scanner
 
+The public demo is a passive URL risk scanner with a Python/Flask API and an HTML/JavaScript frontend. It analyzes URL patterns and checks a local blocklist without visiting the submitted site or sending the URL to third-party services. The server can refresh its URLhaus blocklist snapshot at startup without sending any scan data.
 
----
+## Features
 
-🛡️ CyberGuard URL Scanner
+- Heuristic analysis of suspicious URL patterns
+- Lexical analysis, including character entropy
+- Matching against a local blocklist
+- A risk score with findings and lexical details
+- Responsive interface for desktop and mobile
 
-A web-based cybersecurity tool that analyzes URLs using heuristic analysis, active HTTP probing, and threat intelligence integrations to identify potentially malicious or suspicious websites.
-
-
----
-
-📌 Features
-
-🔍 Detects suspicious URLs using heuristic analysis
-
-🌐 Performs SSRF-safe active HTTP probing
-
-🧠 Analyzes URL lexical patterns and entropy
-
-📊 Generates a risk score with detailed scan reports
-
-🤖 Optional AI-powered security analysis using OpenAI API
-
-🦠 Supports VirusTotal reputation lookup
-
-📱 Fully responsive interface for desktop and mobile
-
-⚡ Fast and lightweight web application
-
-
-
----
-
-🛠️ Tech Stack
+## Tech Stack
 
 Frontend: HTML5, CSS3, JavaScript
 
 Backend: Python, Flask
 
-APIs: OpenAI API, VirusTotal API
-
 Deployment: Render
 
+## How It Works
 
+1. Enter a URL and select **Scan**.
+2. The server checks the URL's structure and compares it with the local blocklist.
+3. Review the risk score and findings. A low score does not mean the site is safe.
 
----
+## Scan Report
 
-🚀 How It Works
+The report includes the risk score, normalized hostname, heuristic and blocklist findings, and lexical details.
 
-1. Enter the target URL.
+## Optional Local HTTP Probe
 
+The hosted demo remains passive. To enable the optional probe on your own machine, start Flask bound to loopback from Bash:
 
-2. Select optional security checks.
+```bash
+FLASK_HOST=127.0.0.1 ENABLE_HTTP_PROBE=1 python app.py
+```
 
+Open the URL printed by Flask and select **Optional local HTTP probe** before scanning. This sends an HTTP HEAD request to the site on port 80 or 443, only over validated public IPv4 addresses. The probe follows at most two redirects, does not download a response body, and skips URLs that match the local blocklist. Reachability does not affect the risk score.
 
-3. Start the scan.
+Do not expose the opt-in server through a public proxy or tunnel. The API does not send submitted URLs to reputation providers or AI services.
 
+Run the offline probe tests with:
 
-4. The application performs heuristic analysis and optional threat intelligence lookups.
-
-
-5. View the security report, risk score, and metadata.
-
-
-
-
----
-
-
-
-
-assets/home-page.png
-
-Shows the clean and responsive CyberGuard URL Scanner interface.
-
-
----
-
-🔹 Scan Result
-
-
-
-
-assets/scan-result.png
-
-Displays heuristic analysis, risk score, lexical telemetry, and probe metadata after scanning.
-
-
----
-
-📊 Scan Report Includes
-
-Risk Index
-
-Target Host Information
-
-Heuristic Detection Results
-
-Lexical Telemetry
-
-Active HTTP Probe Status
-
-VirusTotal Reputation (Optional)
-
-OpenAI Security Analysis (Optional)
+```bash
+python -B -m unittest discover -s tests
+```
 
 
 
@@ -137,7 +76,7 @@ Identify suspicious and potentially malicious URLs.
 
 Demonstrate practical cybersecurity concepts.
 
-Integrate threat intelligence APIs.
+Explain the signals behind a risk score.
 
 Provide an easy-to-use security analysis platform.
 
@@ -169,7 +108,7 @@ Additional Threat Intelligence APIs
 
 ⭐ Key Highlights
 
-Secure SSRF-safe URL validation
+Passive scans do not contact the submitted site
 
 Modern cybersecurity-themed UI
 

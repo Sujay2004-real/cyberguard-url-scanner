@@ -1,57 +1,73 @@
-"""Optional live reputation: URLhaus, VirusTotal, OpenAI, SSRF-safe HTTP probe."""
+"""Optional HTTP reachability and URL reputation checks."""
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import os
+import re
 import socket
+import ssl
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlsplit
 
 from reputation_providers import query_openai_url_risk, query_virustotal_url
 
 # URLhaus requires a free key: https://auth.abuse.ch/
 URLHAUS_URL = "https://urlhaus-api.abuse.ch/v1/url/"
-_MAX_PROBE_BODY = 65536
-_MAX_REDIRECTS = 5
+_MAX_REDIRECTS = 2
+_MAX_TARGET_LENGTH = 4096
+_HEAD_TIMEOUT = 3.0
 _PROBE_TIMEOUT = 8.0
+_PORTS = {"http": 80, "https": 443}
+_REDIRECTS = {301, 302, 303, 307, 308}
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_SPECIAL_IPV4 = tuple(
+    ipaddress.IPv4Network(network)
+    for network in ("192.0.0.0/24", "192.31.196.0/24", "192.52.193.0/24", "192.88.99.0/24", "192.175.48.0/24")
+)
 
 
-def _ip_allowed(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if addr.version == 6 and addr.ipv4_mapped is not None:
-        return _ip_allowed(ipaddress.IPv4Address(addr.ipv4_mapped))
-    return bool(addr.is_global)
+def _valid_url_text(value: str) -> bool:
+    return 0 < len(value) <= _MAX_TARGET_LENGTH and "\\" not in value and not any(
+        ord(char) < 33 or ord(char) == 127 for char in value
+    )
 
 
-def _hostnames_safe_for_request(hostname: str) -> tuple[bool, str | None]:
-    host = hostname.strip().strip("[]")
+def _public_probe_address(host: str, port: int) -> ipaddress.IPv4Address | None:
     try:
-        ipaddress.ip_address(host)
-        if not _ip_allowed(ipaddress.ip_address(host.split("%")[0])):
-            return False, "literal_ip_not_public"
-        return True, None
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
-    except socket.gaierror as e:
-        return False, f"dns_error:{e!s}"
-    seen: set[str] = set()
-    for info in infos:
-        sockaddr = info[4]
-        ip_str = sockaddr[0].split("%", 1)[0]
-        if ip_str in seen:
-            continue
-        seen.add(ip_str)
+        addresses = [ipaddress.IPv4Address(host)]
+    except ipaddress.AddressValueError:
+        if "." not in host:
+            return None
+        records = socket.getaddrinfo(f"{host}.", port, socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        addresses = [ipaddress.IPv4Address(record[4][0]) for record in records]
+
+    if not addresses or any(
+        not address.is_global or address.is_multicast or any(address in network for network in _SPECIAL_IPV4)
+        for address in addresses
+    ):
+        return None
+    return addresses[0]
+
+
+class _PinnedProbeConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, address: ipaddress.IPv4Address, tls: bool):
+        super().__init__(host, port, timeout=_HEAD_TIMEOUT)
+        self._address = address
+        self._tls = tls
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         try:
-            ip_obj = ipaddress.ip_address(ip_str)
-        except ValueError:
-            return False, f"bad_ip:{ip_str}"
-        if not _ip_allowed(ip_obj):
-            return False, f"blocked_ip:{ip_str}"
-    if not seen:
-        return False, "no_addresses"
-    return True, None
+            sock.settimeout(self.timeout)
+            sock.connect((str(self._address), self.port))
+            if self._tls:
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
+            self.sock = sock
+        except BaseException:
+            sock.close()
+            raise
 
 
 def query_urlhaus(url: str, auth_key: str) -> dict[str, Any]:
@@ -90,74 +106,67 @@ def query_urlhaus(url: str, auth_key: str) -> dict[str, Any]:
 
 
 def safe_http_probe(start_url: str) -> dict[str, Any]:
-    try:
-        import requests
-    except ImportError:
-        return {"ok": False, "error": "requests_not_installed"}
-
     current = start_url
-    chain: list[str] = []
+    redirects = 0
 
-    for hop in range(_MAX_REDIRECTS + 1):
-        parsed = urlparse(current)
-        if parsed.scheme not in ("http", "https"):
-            return {"ok": False, "error": "invalid_scheme", "chain": chain}
-        host = parsed.hostname
-        if not host:
-            return {"ok": False, "error": "no_host", "chain": chain}
-
-        ok, reason = _hostnames_safe_for_request(host)
-        if not ok:
-            return {"ok": False, "error": reason or "ssrf_blocked", "chain": chain}
+    while True:
+        if not _valid_url_text(current):
+            return {"ok": False, "error": "unsupported_target"}
+        try:
+            parsed = urlsplit(current)
+            port = _PORTS.get(parsed.scheme)
+            host = (parsed.hostname or "").removesuffix(".").encode("idna").decode("ascii").lower()
+            if (
+                port is None
+                or parsed.port not in (None, port)
+                or parsed.username is not None
+                or parsed.netloc.startswith("[")
+                or len(host) > 253
+                or not all(_DNS_LABEL.fullmatch(label) for label in host.split("."))
+            ):
+                return {"ok": False, "error": "unsupported_target"}
+        except ValueError:
+            return {"ok": False, "error": "unsupported_target"}
 
         try:
-            r = requests.get(
-                current,
-                timeout=_PROBE_TIMEOUT,
-                stream=True,
-                allow_redirects=False,
-                headers={"User-Agent": "MaliciousURLScanner/1.0 (research; +local)"},
-            )
-        except Exception as e:
-            return {"ok": False, "error": str(e), "chain": chain, "last_url": current}
+            address = _public_probe_address(host, port)
+        except OSError:
+            return {"ok": False, "error": "dns_error"}
+        if address is None:
+            return {"ok": False, "error": "non_public_address"}
 
-        chain.append(current)
-
-        if r.status_code in (301, 302, 303, 307, 308):
-            loc = r.headers.get("Location")
-            r.close()
-            if not loc or hop >= _MAX_REDIRECTS:
-                return {
-                    "ok": False,
-                    "error": "redirect_loop_or_missing_location",
-                    "chain": chain,
-                    "status_code": r.status_code,
-                }
-            current = urljoin(current, loc.strip())
-            continue
-
-        ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        total = 0
+        target = quote(parsed.path or "/", safe="/%:@!$&'()*+,;=")
+        if parsed.query:
+            target += "?" + quote(parsed.query, safe="/?%:@!$&'()*+,;=")
+        connection = _PinnedProbeConnection(host, port, address, tls=parsed.scheme == "https")
         try:
-            for chunk in r.iter_content(chunk_size=8192):
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total >= _MAX_PROBE_BODY:
-                    break
+            connection.request("HEAD", target, headers={"Host": host, "Connection": "close"})
+            with connection.getresponse() as response:
+                status = response.status
+                if status not in _REDIRECTS:
+                    content_type = (response.getheader("Content-Type") or "").split(";", 1)[0].strip()
+                    return {
+                        "ok": True,
+                        "status_code": status,
+                        "content_type": content_type[:120] or None,
+                        "final_host": host,
+                        "redirects": redirects,
+                    }
+                location = response.getheader("Location")
+        except (OSError, http.client.HTTPException):
+            return {"ok": False, "error": "connection_failed"}
         finally:
-            r.close()
+            connection.close()
 
-        return {
-            "ok": True,
-            "final_url": current,
-            "status_code": r.status_code,
-            "content_type": ct or None,
-            "bytes_sampled": total,
-            "chain": chain,
-        }
-
-    return {"ok": False, "error": "too_many_redirects", "chain": chain}
+        if redirects >= _MAX_REDIRECTS:
+            return {"ok": False, "error": "redirect_limit"}
+        if not location or not _valid_url_text(location):
+            return {"ok": False, "error": "invalid_redirect"}
+        try:
+            current = urljoin(current, location)
+        except ValueError:
+            return {"ok": False, "error": "invalid_redirect"}
+        redirects += 1
 
 
 def run_live_checks(
@@ -280,12 +289,8 @@ def run_live_checks(
                         }
                     )
             else:
-                err = str(probe.get("error", "unknown"))
-                if (
-                    err == "ssrf_blocked"
-                    or err == "literal_ip_not_public"
-                    or err.startswith("blocked_ip:")
-                ):
+                err = probe.get("error")
+                if err == "non_public_address":
                     findings.append(
                         {
                             "severity": "medium",
@@ -294,7 +299,7 @@ def run_live_checks(
                             "weight": 15,
                         }
                     )
-                elif "dns_error" in err:
+                elif err == "dns_error":
                     findings.append(
                         {
                             "severity": "low",
