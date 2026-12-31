@@ -1,5 +1,7 @@
 # CyberGuard URL Scanner
 
+<img src="docs/images/banner.svg" width="100%" alt="A fake PayPal address with three parts marked: login in host, plus 25; posing as PayPal, plus 58; bait word, plus 18. Score 100, likely malicious.">
+
 The public demo is a passive URL risk scanner with a Python/Flask API and an HTML/JavaScript frontend. It analyzes URL patterns and checks a local blocklist without visiting the submitted site or sending the URL to third-party services. The server can refresh its URLhaus blocklist snapshot at startup without sending any scan data.
 
 ## Features
